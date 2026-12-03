@@ -2,9 +2,9 @@
 set -euo pipefail
 
 distribution=$(realpath -- "${1:?expected distribution directory}")
-version=${2:?expected beta version}
+version=${2:?expected beta or stable version}
 destination=${3:?expected extraction directory}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]
 bundle="zeus-$version-linux-x86_64"
 archive="$bundle.tar.gz"
 (

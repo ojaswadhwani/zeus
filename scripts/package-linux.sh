@@ -2,10 +2,10 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-channel=${1:?expected preview or beta}
+channel=${1:?expected preview, beta, or stable}
 case "$channel" in
-    preview | beta) ;;
-    *) echo "Expected preview or beta, got $channel." >&2; exit 1 ;;
+    preview | beta | stable) ;;
+    *) echo "Expected preview, beta, or stable, got $channel." >&2; exit 1 ;;
 esac
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
@@ -16,7 +16,8 @@ fi
 package_id=$(cargo pkgid --locked)
 version=${package_id##*[@#]}
 if [[ $channel == preview && $version != *-preview ]] ||
-   [[ $channel == beta && ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+   [[ $channel == beta && ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] ||
+   [[ $channel == stable && ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Expected a $channel package version, got $version." >&2
     exit 1
 fi
@@ -37,7 +38,7 @@ mkdir -p -- "$staging/$bundle" "$destination"
 cp -- "$build_dir/release/zeus-local" "$build_dir/release/zeus-node" \
     LICENSE README.md CHANGELOG.md SECURITY.md "$staging/$bundle/"
 cp -R -- docs "$staging/$bundle/"
-if [[ $channel == beta ]]; then
+if [[ $channel != preview ]]; then
     cp -- Cargo.lock "$staging/$bundle/"
     cargo tree --locked --features replication --target x86_64-unknown-linux-gnu \
         --edges normal,build --prefix none --format '{p} | {l}' |

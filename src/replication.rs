@@ -2,6 +2,7 @@ use protobuf::Message as _;
 use raft::eraftpb::{Entry, HardState, Message, Snapshot};
 use raft::{Config, RawNode, Ready, StateRole, Storage};
 use std::collections::VecDeque;
+use std::fs;
 use std::path::{Path, PathBuf};
 use zeus::{BatchOp, Store};
 
@@ -20,6 +21,7 @@ const HARD_STATE: &[u8] = b"hard-state";
 const SNAPSHOT: &[u8] = b"snapshot-image";
 const BATCH_MAGIC: &[u8] = b"ZB01";
 pub(crate) const MAX_SNAPSHOT_IMAGE: usize = 16 * 1024 * 1024;
+const MIN_STATE_COMPACTION_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Node {
     pub(crate) raft: RawNode<RaftStorage>,
@@ -234,7 +236,12 @@ impl Node {
         metadata.index = index;
         metadata.term = storage.term(index).unwrap();
         metadata.set_conf_state(storage.initial_state().unwrap().conf_state);
-        snapshot::validate(&image, &self.cluster).unwrap();
+        let rows = snapshot::validate(&image, &self.cluster).unwrap();
+        // A compacted store has one record per live row. Allow for its headers
+        // as well as the image bytes before deciding whether to rewrite it.
+        let live_bytes = image.data.len() as u64 + 20 * (rows.len() as u64 + 1);
+        let compact_state = fs::metadata(&self.data_path).unwrap().len()
+            > 2 * live_bytes + MIN_STATE_COMPACTION_BYTES;
         let reference = snapshot::save(&self.data_path, &image).unwrap();
         self.log
             .put(SNAPSHOT, &reference.write_to_bytes().unwrap())
@@ -243,6 +250,9 @@ impl Node {
         let entries = read_entries(&self.log, index);
         *self.raft.mut_store() = RaftStorage::new(image, &entries, read_hard_state(&self.log));
         self.trim_log(index);
+        if compact_state {
+            self.data.compact().unwrap();
+        }
         self.snapshot_limit_blocked = false;
     }
 

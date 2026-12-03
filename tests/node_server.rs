@@ -274,18 +274,32 @@ fn spawn_node(
 #[test]
 #[ignore = "requires ZEUS_PREVIEW_BIN pointing to the v0.2.0-preview zeus-node binary"]
 fn offline_preview_upgrade_preserves_state_and_allows_prewrite_rollback() {
-    let preview =
-        PathBuf::from(std::env::var_os("ZEUS_PREVIEW_BIN").expect("set ZEUS_PREVIEW_BIN"))
-            .canonicalize()
-            .unwrap();
-    let version = Command::new(&preview).arg("--version").output().unwrap();
+    rehearse_offline_upgrade("ZEUS_PREVIEW_BIN", "0.2.0-preview");
+}
+
+#[test]
+#[ignore = "requires ZEUS_BETA_BIN pointing to the v0.3.0-beta.2 zeus-node binary"]
+fn offline_beta_upgrade_preserves_state_and_allows_prewrite_rollback() {
+    rehearse_offline_upgrade("ZEUS_BETA_BIN", "0.3.0-beta.2");
+}
+
+fn rehearse_offline_upgrade(source_binary: &str, source_version: &str) {
+    let source = std::env::var_os(source_binary).unwrap_or_else(|| panic!("set {source_binary}"));
+    let source = PathBuf::from(source).canonicalize().unwrap();
+    let version = Command::new(&source).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert_eq!(version.stdout, b"zeus-node 0.2.0-preview\n");
+    assert_eq!(
+        version.stdout,
+        format!("zeus-node {source_version}\n").as_bytes()
+    );
     let candidate =
         PathBuf::from(std::env::var_os("ZEUS_CANDIDATE_BIN").unwrap_or_else(|| BIN.into()))
             .canonicalize()
             .unwrap();
-    let root = std::env::temp_dir().join(format!("zeus-upgrade-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "zeus-upgrade-{}-{source_version}",
+        std::process::id()
+    ));
     fs::create_dir(&root).unwrap();
     let dir = TestDir(root);
     issue_credentials(&dir.0);
@@ -308,7 +322,7 @@ fn offline_preview_upgrade_preserves_state_and_allows_prewrite_rollback() {
             ))
         })
     };
-    let mut voters = start(&preview, &dir.0);
+    let mut voters = start(&source, &dir.0);
     let leader = find_leader(&dir.0, &addresses, &mut voters);
     let address = &addresses[leader];
     for sequence in 1..=33 {
@@ -366,6 +380,19 @@ fn offline_preview_upgrade_preserves_state_and_allows_prewrite_rollback() {
         );
     };
 
+    // Interrupt the upgrade after one candidate has opened its voter files.
+    let interrupted = spawn_node(&candidate, &dir.0, &addresses[0], &addresses, 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if call(&dir.0, &addresses[0], "live", &[]).status.success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "candidate voter did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!call(&dir.0, &addresses[0], "ready", &[]).status.success());
+    drop(interrupted);
+
     let mut voters = start(&candidate, &dir.0);
     let leader = find_leader(&dir.0, &addresses, &mut voters);
     assert_eq!(
@@ -375,7 +402,7 @@ fn offline_preview_upgrade_preserves_state_and_allows_prewrite_rollback() {
     verify_source_state(&dir.0, &addresses[leader]);
     drop(voters);
 
-    let mut voters = start(&preview, &rollback);
+    let mut voters = start(&source, &rollback);
     let leader = find_leader(&rollback, &addresses, &mut voters);
     verify_source_state(&rollback, &addresses[leader]);
     drop(voters);
@@ -391,6 +418,111 @@ fn offline_preview_upgrade_preserves_state_and_allows_prewrite_rollback() {
         call(&dir.0, address, "get", &["kept"]).stdout,
         b"after-upgrade\n"
     );
+    drop(voters);
+
+    let mut voters = start(&candidate, &dir.0);
+    let leader = find_leader(&dir.0, &addresses, &mut voters);
+    let address = &addresses[leader];
+    assert_eq!(
+        call(&dir.0, address, "put", &["35", "kept", "after-upgrade"]).stdout,
+        b"OK\n"
+    );
+    assert_eq!(
+        call(&dir.0, address, "get", &["kept"]).stdout,
+        b"after-upgrade\n"
+    );
+}
+
+#[test]
+#[ignore = "release soak, run with --ignored --nocapture"]
+fn replicated_overwrite_soak() {
+    let operations: u64 = std::env::var("ZEUS_SOAK_OPERATIONS")
+        .unwrap_or_else(|_| "4096".into())
+        .parse()
+        .expect("ZEUS_SOAK_OPERATIONS must be an integer");
+    assert!(operations >= 128);
+    let root = std::env::temp_dir().join(format!("zeus-soak-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = TestDir(root);
+    issue_credentials(&dir.0);
+    for id in 1..=3 {
+        fs::create_dir(dir.0.join(format!("node{id}"))).unwrap();
+    }
+    let reserved = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = reserved
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().to_string());
+    drop(reserved);
+    let start = || [0, 1, 2].map(|index| Some(spawn_voter(&dir.0, &addresses, index)));
+    let mut voters = start();
+    let leader = find_leader(&dir.0, &addresses, &mut voters);
+    let address = &addresses[leader];
+    let mut samples = Vec::new();
+    let started = Instant::now();
+    for sequence in 1..=operations {
+        let value = format!("{sequence:012288}");
+        let request = Instant::now();
+        let result = call(
+            &dir.0,
+            address,
+            "put",
+            &[&sequence.to_string(), "hot", &value],
+        );
+        assert_eq!(
+            result.stdout, b"OK\n",
+            "write {sequence}: {:?}",
+            result.stderr
+        );
+        samples.push(request.elapsed());
+    }
+    let elapsed = started.elapsed();
+    samples.sort_unstable();
+    let p99 = samples[samples.len() - 1 - samples.len() / 100];
+    println!(
+        "writes={operations} ops_per_sec={:.2} client_p99_ms={:.2}",
+        operations as f64 / elapsed.as_secs_f64(),
+        p99.as_secs_f64() * 1000.0,
+    );
+    let path = dir.0.join(format!("node{0}/{0}.data", leader + 1));
+    let state_bytes = fs::metadata(path).unwrap().len();
+    println!("leader_state_bytes={state_bytes}");
+    assert!(state_bytes < 2 * 1024 * 1024);
+    drop(voters);
+    let mut voters = start();
+    let leader = find_leader(&dir.0, &addresses, &mut voters);
+    assert_eq!(
+        call(&dir.0, &addresses[leader], "get", &["hot"]).stdout,
+        format!("{operations:012288}\n").as_bytes(),
+    );
+    let output = Command::new("python3")
+        .current_dir(&dir.0)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/benchmark-replicated.py"
+        ))
+        .args([
+            "--binary",
+            BIN,
+            "--ca",
+            "ca.pem",
+            "--cert",
+            "other-client.pem",
+            "--key",
+            "other-client.key",
+            "--keys",
+            "4",
+            "--operations",
+            "32",
+        ])
+        .args(&addresses)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let report = String::from_utf8(output.stdout).unwrap();
+    for field in ["write", "read", "mixed"] {
+        assert!(report.contains(&format!("\"phase\": \"{field}\"")));
+    }
+    assert!(report.contains("\"healthy_convergence_ms\""));
 }
 
 fn interrupt_snapshot(root: &Path, address: &str, leader: usize, follower: usize) {

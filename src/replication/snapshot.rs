@@ -11,6 +11,7 @@ use zeus::{BatchOp, MAX_KEY_SIZE, MAX_VALUE_SIZE, Store};
 const MAGIC: &[u8] = b"ZEUSSN01";
 const REFERENCE: &[u8] = b"ZEUSREF1";
 const DISK_CHUNK: usize = 256 * 1024;
+const DISK_BATCH_CHUNKS: usize = 8;
 
 fn image_path(path: &Path, image: &Snapshot) -> PathBuf {
     let metadata = image.get_metadata();
@@ -22,8 +23,21 @@ pub(super) fn save(path: &Path, image: &Snapshot) -> io::Result<Snapshot> {
     let stage = path.with_extension("snapshot-staging");
     remove_if_exists(&stage)?;
     let mut file = Store::open(&stage)?;
-    for (index, chunk) in image.data.chunks(DISK_CHUNK).enumerate() {
-        file.put(&(index as u64).to_be_bytes(), chunk)?;
+    for (batch_index, bytes) in image
+        .data
+        .chunks(DISK_CHUNK * DISK_BATCH_CHUNKS)
+        .enumerate()
+    {
+        let first = batch_index * DISK_BATCH_CHUNKS;
+        let keys: Vec<_> = (first..first + DISK_BATCH_CHUNKS)
+            .map(|index| (index as u64).to_be_bytes())
+            .collect();
+        let batch: Vec<_> = keys
+            .iter()
+            .zip(bytes.chunks(DISK_CHUNK))
+            .map(|(key, chunk)| BatchOp::Put(key, chunk))
+            .collect();
+        file.write_batch(&batch)?;
     }
     drop(file);
     fs::rename(stage, image_path(path, image))?;

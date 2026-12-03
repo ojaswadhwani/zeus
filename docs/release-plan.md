@@ -25,6 +25,11 @@ The [0.2 packaging checklist](replicated-preview-release.md) describes the archi
 The [certificate rotation procedure](certificate-rotation.md) covers the offline credential cutover for the operational beta.
 The [operational beta upgrade procedure](operational-beta-upgrade.md) covers the preview-to-beta upgrade and pre-write rollback rehearsal.
 The [operational beta packaging procedure](operational-beta-release.md) covers the archive, dependency inventory and signed provenance.
+The [1.0 readiness checklist](stable-readiness.md) records the proposed compatibility scope and how to run the upgrade and overwrite checks.
+The [AWS Sydney baseline](stable-readiness.md#aws-sydney-baseline-for-030-beta2) records the three-voter workload and failover results for the published `0.3.0-beta.2` binary.
+The [December 3 release checkpoint](stable-readiness.md#december-3-2026-release-checkpoint) records local candidate validation, archive verification, and the remaining 1.0 gates.
+The [December 4 AWS Sydney local-NVMe run](stable-readiness.md#aws-sydney-local-nvme-run-for-100-rc1) records the three-voter performance and failover results for `1.0.0-rc.1`.
+The [1.0.0 staging results](stable-readiness.md#100-archive-staging) record archive verification, the 14 MiB capacity run, and provisional regression budgets.
 
 Publish hardware, operating system, Rust version, dataset size, key and value sizes, concurrency, and durability settings with each benchmark. Include sustained read, write, and mixed workloads with a dataset larger than RAM. Record throughput, p50 and p99 latency, idle and peak RSS, write amplification, and restart time. For clustered releases, also measure failover time and follower catch-up. Set regression budgets from the alpha baseline before using them as release gates.
 
