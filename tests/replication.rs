@@ -252,6 +252,41 @@ fn linearizable_read_requires_fresh_quorum_and_local_application() {
 }
 
 #[test]
+fn repeated_overwrites_compact_state_and_preserve_retry_after_restart() {
+    let dir = TestDir::new("state-compaction");
+    let mut cluster = Cluster {
+        nodes: MEMBERS.map(|id| Some(Node::open(&dir.0, id))),
+        outbound: VecDeque::new(),
+        isolated: None,
+    };
+    cluster.node(1).raft.campaign().unwrap();
+    assert!(cluster.drive(None).is_none());
+    let mut value = vec![0; 12 * 1024];
+    let path = dir.0.join("1.data");
+    for sequence in 1..=128 {
+        value[0] = sequence as u8;
+        cluster
+            .node(1)
+            .submit(sequence, 1, sequence, &[(KEY, &value)]);
+        assert!(cluster.drive(None).is_none());
+        for id in MEMBERS {
+            cluster.node(id).maybe_snapshot(32);
+        }
+        assert!(fs::metadata(&path).unwrap().len() < 2 * 1024 * 1024);
+    }
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"ZEUSDB01");
+    drop(cluster.nodes[0].take());
+    let reopened = Node::open(&dir.0, 1);
+    assert_eq!(reopened.data.get(KEY).unwrap(), Some(value.clone()));
+    let retry = reopened
+        .data
+        .get(&retry_key(&1_u64.to_be_bytes()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&retry[..8], &128_u64.to_be_bytes());
+}
+
+#[test]
 fn snapshot_limit_signal_clears_when_compaction_resumes() {
     let dir = TestDir::new("snapshot-limit");
     let mut cluster = Cluster {

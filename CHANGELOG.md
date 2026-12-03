@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reclaim obsolete replicated state-machine records after snapshot creation when enough dead space has accumulated. Snapshot sidecars now sync multiple chunks per batch.
+- Added a repeated-overwrite soak and an offline upgrade rehearsal from `0.3.0-beta.2`, including pre-write rollback and a candidate restart after a new write.
+
 ## 0.3.0-beta.2
 
 - Added offline backup of a stopped replicated voter and restore into a fresh three-voter cluster. Restores preserve key-value data and certificate-scoped retry records. See the [backup and restore procedure](docs/backup-restore.md).
