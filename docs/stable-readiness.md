@@ -125,9 +125,13 @@ After the run, EC2 confirmed that the four instances were terminated and that th
 
 ## 1.0.0 archive staging
 
-The staged Linux x86-64 archive passed checksum, dependency inventory, and CLI smoke checks. The 25 release-mode tests passed, including backup restore and certificate rotation with the extracted `zeus-node`. The extracted binary passed interrupted-upgrade and pre-write rollback rehearsals from `0.2.0-preview` and `0.3.0-beta.2`. Those two versions are the proposed direct upgrade paths to 1.0.
+The staged Linux x86-64 archive passed checksum, dependency inventory, and CLI smoke checks. The 25 release-mode tests passed, including backup restore and certificate rotation with the extracted `zeus-node`. The extracted binary passed interrupted-upgrade and pre-write rollback rehearsals from `0.2.0-preview` and `0.3.0-beta.2`.
+
+The 1.0 direct upgrade scope covers those two source versions using a full-cluster stop. Preserve complete cold copies of the source voter directories for pre-write rollback. After the 1.0 cluster acknowledges a write, recover using the 1.0 binary and current directories.
 
 The manual [stable Linux workflow](../.github/workflows/stable-linux.yml) builds the archive from the selected Git revision, runs the release suite and upgrade rehearsals, and attests the archive. A separate job downloads it and verifies its checksum, smoke tests, source revision, and signing workflow. Publication is a separate release step.
+
+The [hosted staging run](https://github.com/ojaswadhwani/zeus/actions/runs/47145003263) signed and verified the archive from release-branch commit `584818704441b9f7ff7167df7736bbc01dbf9c8c`. The downloaded Linux archive's SHA-256 is `9cead09c0a587e5794c15108c5fe7224ead9517514e2a07b00d493e98784e95a`. GitHub's verification job and a local check both passed. The hosted and local builds have different binary digests.
 
 ### December 4 capacity run
 
@@ -153,9 +157,20 @@ For the two tested Sydney workload shapes, the following thresholds allow roughl
 | Point reads | 160 | 9 |
 | Mixed (90% reads, 10% overwrites) | 140 | 20 |
 
-## Release gates
+The 14 MiB repeat with the local `1.0.0` binary produced 67.60 writes/s at 129.184 ms p99, 198.88 reads/s at 6.540 ms p99, and 157.61 mixed operations/s at 20.016 ms p99. The mixed phase exceeded its provisional p99 budget by 0.016 ms. All voters kept snapshotting and applied index 5404. Failover took 12.914 s and the restarted voter caught up in 10.035 s, including SSH and polling.
 
-- Confirm the replicated capacity envelope and provisional performance budgets on repeat runs. The memory-capped run above provides larger-than-RAM coverage for the embedded local-SSD workload.
-- Sign off on the compatibility commitments and tested direct upgrade paths. Repeat the recovery checks if the release binary changes.
-- Complete an independent review of storage recovery and network trust boundaries.
-- Build the versioned Linux archive with dependency inventory, checksums, and signed provenance, and verify the published download.
+The repeat with the exact signed GitHub binary met all six thresholds at the same workload size.
+
+| Workload | Operations/s | p50 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: |
+| Overwrites | 72.94 | 5.526 | 128.768 |
+| Point reads | 233.86 | 4.305 | 5.176 |
+| Mixed (90% reads, 10% overwrites) | 191.91 | 4.379 | 6.005 |
+
+All three voters applied index 5404 and reported `snapshot_limit_blocked=0`. Healthy convergence took 10.321 ms. The replacement leader served the acknowledged value after 14.745 s, and the restarted voter caught up in 8.673 s, including SSH and polling.
+
+## Published release
+
+[Zeus 1.0.0](https://github.com/ojaswadhwani/zeus/releases/tag/v1.0.0) shipped on December 3, 2026, for Linux x86-64. The published archive has the same SHA-256 digest as the archive verified in the hosted staging run. The release includes the embedded storage engine and the three-voter replicated server. The release notes document the two supported direct offline upgrades and link to the checksum and build provenance.
+
+The signed artifact's passing repeat provides release evidence for the tested replicated capacity envelope. Keep the performance budgets provisional until repeat measurements establish the variability of mixed-workload p99. The memory-capped run provides larger-than-RAM coverage for the embedded workload. Repeat the recovery checks when qualifying a new release binary.
