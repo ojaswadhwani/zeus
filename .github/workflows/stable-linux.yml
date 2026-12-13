@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - release/1.0.0
+      - release/1.1.0
 
 permissions:
   contents: read
@@ -34,6 +35,7 @@ jobs:
       - name: Run release tests and rehearse interrupted upgrades
         env:
           ZEUS_CANDIDATE_BIN: ${{ steps.package.outputs.binary }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cargo test --locked --release --all-features --all-targets
@@ -49,6 +51,15 @@ jobs:
           done
           export ZEUS_PREVIEW_BIN="$RUNNER_TEMP/v0.2.0-preview/target/release/zeus-node"
           export ZEUS_BETA_BIN="$RUNNER_TEMP/v0.3.0-beta.2/target/release/zeus-node"
+          source="$RUNNER_TEMP/published-1.0.0"
+          archive=zeus-1.0.0-linux-x86_64.tar.gz
+          mkdir "$source"
+          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --dir "$source" \
+            --pattern "$archive" --pattern SHA256SUMS
+          printf '%s  %s\n' 9cead09c0a587e5794c15108c5fe7224ead9517514e2a07b00d493e98784e95a \
+            "$source/$archive" | sha256sum --strict -c
+          bash scripts/verify-linux-beta.sh "$source" 1.0.0 "$RUNNER_TEMP/extracted-1.0.0"
+          export ZEUS_STABLE_1_0_BIN="$RUNNER_TEMP/extracted-1.0.0/zeus-1.0.0-linux-x86_64/zeus-node"
           cargo test --locked --release --features replication --test node_server \
             preserves_state_and_allows_prewrite_rollback -- --ignored
       - name: Sign build provenance

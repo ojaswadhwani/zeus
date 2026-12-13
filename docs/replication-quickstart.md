@@ -77,6 +77,8 @@ Stop the surviving servers with `kill` followed by their stored PIDs. Retain the
 
 The server accepts one active client operation per leader and gives accepted requests a two-second deadline. Keys can be up to 1 KiB and values up to 16 KiB. A replicated batch can contain up to 128 operations and 64 KiB of encoded operations. A scan can request up to 128 rows.
 
+## Snapshot capacity
+
 Every 32 applied Raft entries, a voter attempts to create a snapshot and compact its covered Raft log. The snapshot includes retry state and is bound to the configured voter certificates. Transfers use 64 KiB chunks over mutual TLS. If a connection breaks, the next transfer starts from the first chunk. A voter validates the complete image before recording it on disk and installing it.
 
 The snapshot image includes values, keys, retry records, and metadata. The default limit is 16 MiB. To raise it, set `ZEUS_SNAPSHOT_LIMIT_MIB` to a whole number from 16 through 64. For example, `export ZEUS_SNAPSHOT_LIMIT_MIB=32` in the environment that starts each voter. Use the same setting on all three voters and for [backup and restore](backup-restore.md). Apply a limit change with a full-cluster stop and restart. A voter refuses to open a stored snapshot larger than its startup limit.

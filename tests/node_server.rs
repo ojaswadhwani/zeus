@@ -298,6 +298,12 @@ fn offline_beta_upgrade_preserves_state_and_allows_prewrite_rollback() {
     rehearse_offline_upgrade("ZEUS_BETA_BIN", "0.3.0-beta.2");
 }
 
+#[test]
+#[ignore = "requires ZEUS_STABLE_1_0_BIN pointing to the published v1.0.0 zeus-node binary"]
+fn offline_stable_1_0_upgrade_preserves_state_and_allows_prewrite_rollback() {
+    rehearse_offline_upgrade("ZEUS_STABLE_1_0_BIN", "1.0.0");
+}
+
 fn rehearse_offline_upgrade(source_binary: &str, source_version: &str) {
     let source = std::env::var_os(source_binary).unwrap_or_else(|| panic!("set {source_binary}"));
     let source = PathBuf::from(source).canonicalize().unwrap();
@@ -705,6 +711,7 @@ fn offline_backup_restores_a_fresh_three_node_cluster() {
 #[test]
 fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
     const LIMIT_ENV: &str = "ZEUS_SNAPSHOT_LIMIT_MIB";
+    const ROWS: usize = 4_000;
     let root = std::env::temp_dir().join(format!("zeus-large-snapshot-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let dir = TestDir(root);
@@ -723,8 +730,8 @@ fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
     let mut data = zeus::Store::open(dir.0.join("source/1.data")).unwrap();
     data.put(b"applied-index", &64_u64.to_be_bytes()).unwrap();
     let value = "x".repeat(16 * 1024);
-    for start in (0..1024).step_by(64) {
-        let keys: Vec<_> = (start..start + 64)
+    for start in (0..ROWS).step_by(64) {
+        let keys: Vec<_> = (start..(start + 64).min(ROWS))
             .map(|i| format!("client/bulk-{i}"))
             .collect();
         let batch: Vec<_> = keys
@@ -754,7 +761,7 @@ fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
     assert!(String::from_utf8_lossy(&cli(Some("65"), &backup).stderr).contains(LIMIT_ENV));
     assert!(String::from_utf8_lossy(&cli(None, &backup).stderr).contains("snapshot limit"));
     assert!(!dir.0.join("large.table").exists());
-    ok(cli(Some("32"), &backup));
+    ok(cli(Some("64"), &backup));
 
     for (id, name) in [("1", "node1"), ("2", "node2")] {
         let restore = [
@@ -768,21 +775,21 @@ fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
         ];
         assert!(String::from_utf8_lossy(&cli(None, &restore).stderr).contains("snapshot limit"));
         assert_eq!(fs::read_dir(dir.0.join(name)).unwrap().count(), 0);
-        ok(cli(Some("32"), &restore));
+        ok(cli(Some("64"), &restore));
     }
 
     let command = |i: usize| voter_command(Path::new(BIN), &dir.0, &addresses[i], &addresses, i);
     let rejected = command(0).env_remove(LIMIT_ENV).output().unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("stored snapshot"));
-    let spawn = |i| Voter(command(i).env(LIMIT_ENV, "32").spawn().unwrap());
+    let spawn = |i| Voter(command(i).env(LIMIT_ENV, "64").spawn().unwrap());
     let mut voters = [Some(spawn(0)), Some(spawn(1)), None];
     let leader = find_leader(&dir.0, &addresses, &mut voters);
-    let output = call(&dir.0, &addresses[leader], "get", &["bulk-1023"]);
+    let output = call(&dir.0, &addresses[leader], "get", &["bulk-3999"]);
     assert_eq!(output.stdout, format!("{value}\n").as_bytes());
 
     voters[2] = Some(spawn(2));
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let output = call(&dir.0, &addresses[2], "metrics", &[]);
         let metrics = String::from_utf8_lossy(&output.stdout);
@@ -790,7 +797,7 @@ fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
             assert!(
                 metrics
                     .lines()
-                    .any(|line| line == "snapshot_limit_bytes=33554432")
+                    .any(|line| line == "snapshot_limit_bytes=67108864")
             );
             let bytes: usize = metrics
                 .lines()
@@ -798,7 +805,7 @@ fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            assert!(bytes > 16 * 1024 * 1024);
+            assert!((62 * 1024 * 1024..=64 * 1024 * 1024).contains(&bytes));
             break;
         }
         assert!(
