@@ -12,8 +12,8 @@ mod process;
 #[path = "../src/replication.rs"]
 mod replication;
 use replication::{
-    APPLIED_INDEX, LAST_INDEX, MEMBERS, Node, ReadReply, WriteReply, read_hard_state, retry_key,
-    stored_index,
+    APPLIED_INDEX, DEFAULT_SNAPSHOT_LIMIT, LAST_INDEX, MEMBERS, Node, ReadReply, WriteReply,
+    read_hard_state, retry_key, stored_index,
 };
 
 const KEY: &[u8] = b"client/key";
@@ -28,7 +28,9 @@ impl Node {
                 ..Config::default()
             },
             Vec::new(),
+            DEFAULT_SNAPSHOT_LIMIT,
         )
+        .unwrap()
     }
 
     fn submit(&mut self, request: u64, client: u64, sequence: u64, puts: &[(&[u8], &[u8])]) {
@@ -302,7 +304,7 @@ fn snapshot_limit_signal_clears_when_compaction_resumes() {
 
     // Populate local state directly to exercise the snapshot size limit.
     let value = vec![b'x'; zeus::MAX_VALUE_SIZE];
-    for row in 0..(replication::MAX_SNAPSHOT_IMAGE / value.len()) {
+    for row in 0..(DEFAULT_SNAPSHOT_LIMIT / value.len()) {
         let key = format!("client/bulk-{row}");
         cluster.node(1).data.put(key.as_bytes(), &value).unwrap();
     }
@@ -319,7 +321,97 @@ fn snapshot_limit_signal_clears_when_compaction_resumes() {
     let leader = cluster.node(1);
     leader.maybe_snapshot(1);
     assert!(!leader.snapshot_limit_blocked);
-    assert!(leader.raft.store().snapshot_index() > first_index);
+    let compacted_index = leader.raft.store().snapshot_index();
+    assert!(compacted_index > first_index);
+
+    leader.data.put(b"client/bulk-0", &value).unwrap();
+    leader.submit(3, 1, 3, &[(KEY, b"larger")]);
+    assert!(cluster.drive(None).is_none());
+    drop(cluster.nodes[0].take());
+    let mut reopened = Node::open_with_config(
+        &dir.0,
+        Config {
+            id: 1,
+            ..Config::default()
+        },
+        Vec::new(),
+        2 * DEFAULT_SNAPSHOT_LIMIT,
+    )
+    .unwrap();
+    reopened.maybe_snapshot(1);
+    assert!(!reopened.snapshot_limit_blocked);
+    assert!(reopened.raft.store().snapshot_index() > compacted_index);
+    assert!(reopened.raft.store().snapshot_bytes() > DEFAULT_SNAPSHOT_LIMIT);
+}
+
+#[test]
+fn conditional_write_retry_keeps_its_original_result_after_snapshot_and_failover() {
+    let dir = TestDir::new("conditional-retry");
+    let mut cluster = Cluster {
+        nodes: MEMBERS.map(|id| Some(Node::open(&dir.0, id))),
+        outbound: VecDeque::new(),
+        isolated: None,
+    };
+    let compare = |cluster: &mut Cluster, id, sequence, expected, replacement| {
+        let node = cluster.node(id);
+        node.replies.clear();
+        node.submit_conditional(sequence, b"compare", sequence, KEY, expected, replacement)
+            .unwrap();
+        assert!(cluster.drive(None).is_none());
+        cluster.node(id).replies[0].1
+    };
+    cluster.node(1).raft.campaign().unwrap();
+    assert!(cluster.drive(None).is_none());
+    assert_eq!(
+        compare(
+            &mut cluster,
+            1,
+            1,
+            Some(b"".as_slice()),
+            Some(b"unexpected".as_slice())
+        ),
+        WriteReply::ConditionFailed
+    );
+    cluster.node(1).submit(2, 8, 1, &[(KEY, b"")]);
+    assert!(cluster.drive(None).is_none());
+    for id in [2, 3] {
+        cluster.node(id).maybe_snapshot(1);
+    }
+    cluster.nodes = [None, None, None];
+    for id in [2, 3] {
+        cluster.nodes[(id - 1) as usize] = Some(Node::open(&dir.0, id));
+    }
+    cluster.node(2).raft.campaign().unwrap();
+    assert!(cluster.drive(None).is_none());
+    assert_eq!(
+        compare(
+            &mut cluster,
+            2,
+            1,
+            Some(b"".as_slice()),
+            Some(b"unexpected".as_slice())
+        ),
+        WriteReply::ConditionFailed
+    );
+    assert_eq!(
+        compare(&mut cluster, 2, 1, None, None),
+        WriteReply::CommandMismatch
+    );
+    assert_eq!(
+        compare(&mut cluster, 2, 2, Some(b"".as_slice()), None),
+        WriteReply::Applied
+    );
+    assert_eq!(cluster.read(2, KEY), ReadReply::Value(None));
+    cluster.node(2).submit(3, 8, 2, &[(KEY, b"later")]);
+    assert!(cluster.drive(None).is_none());
+    assert_eq!(
+        compare(&mut cluster, 2, 2, Some(b"".as_slice()), None),
+        WriteReply::Applied
+    );
+    assert_eq!(
+        cluster.read(2, KEY),
+        ReadReply::Value(Some(b"later".to_vec()))
+    );
 }
 
 #[test]

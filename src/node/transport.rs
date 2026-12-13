@@ -1,3 +1,4 @@
+use protobuf::{CodedInputStream, Message};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
@@ -123,33 +124,93 @@ pub(crate) fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn write_snapshot(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snapshot too large"))?;
+pub(crate) fn write_snapshot(stream: &mut impl Write, message: &impl Message) -> Result<()> {
+    let length = message.compute_size();
     write_frame(stream, &[b"S".as_slice(), &length.to_be_bytes()].concat())?;
-    for chunk in bytes.chunks(SNAPSHOT_CHUNK) {
-        write_frame(stream, chunk)?;
+    let mut writer = SnapshotWriter {
+        stream,
+        chunk: Vec::with_capacity(SNAPSHOT_CHUNK),
+    };
+    message.write_to_writer(&mut writer)?;
+    if !writer.chunk.is_empty() {
+        write_frame(writer.stream, &writer.chunk)?;
     }
     Ok(())
 }
 
-pub(crate) fn read_snapshot(
+struct SnapshotWriter<'a, W> {
+    stream: &'a mut W,
+    chunk: Vec<u8>,
+}
+
+impl<W: Write> Write for SnapshotWriter<'_, W> {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len();
+        while !bytes.is_empty() {
+            let take = bytes.len().min(SNAPSHOT_CHUNK - self.chunk.len());
+            let (part, rest) = bytes.split_at(take);
+            self.chunk.extend_from_slice(part);
+            bytes = rest;
+            if self.chunk.len() == SNAPSHOT_CHUNK {
+                write_frame(self.stream, &self.chunk)?;
+                self.chunk.clear();
+            }
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // A partial chunk can only be sent when the message is complete.
+        self.stream.flush()
+    }
+}
+
+pub(crate) fn read_snapshot<M: Message>(
     stream: &mut impl Read,
     header: &[u8],
     max_length: usize,
-) -> io::Result<Vec<u8>> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot transfer");
-    let length = u32::from_be_bytes(header.try_into().map_err(|_| invalid())?) as usize;
+) -> Result<M> {
+    let length = u32::from_be_bytes(header.try_into().map_err(|_| invalid_snapshot())?) as usize;
     if length == 0 || length > max_length {
-        return Err(invalid());
+        return Err(invalid_snapshot().into());
     }
-    let mut bytes = Vec::new();
-    while bytes.len() < length {
-        let chunk = read_frame(stream)?;
-        if chunk.len() != SNAPSHOT_CHUNK.min(length - bytes.len()) {
-            return Err(invalid());
+    let mut reader = SnapshotReader {
+        stream,
+        remaining: length,
+        chunk: io::Cursor::new(Vec::new()),
+    };
+    let mut input = CodedInputStream::new(&mut reader);
+    input.push_limit(length as u64)?;
+    let message = M::parse_from(&mut input)?;
+    if input.pos() != length as u64 {
+        return Err(invalid_snapshot().into());
+    }
+    Ok(message)
+}
+
+struct SnapshotReader<'a, R> {
+    stream: &'a mut R,
+    remaining: usize,
+    chunk: io::Cursor<Vec<u8>>,
+}
+
+impl<R: Read> Read for SnapshotReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
         }
-        bytes.extend_from_slice(&chunk);
+        if self.chunk.position() as usize == self.chunk.get_ref().len() && self.remaining > 0 {
+            let chunk = read_frame(self.stream)?;
+            if chunk.len() != SNAPSHOT_CHUNK.min(self.remaining) {
+                return Err(invalid_snapshot());
+            }
+            self.remaining -= chunk.len();
+            self.chunk = io::Cursor::new(chunk);
+        }
+        self.chunk.read(bytes)
     }
-    Ok(bytes)
+}
+
+fn invalid_snapshot() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot transfer")
 }

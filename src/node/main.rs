@@ -8,9 +8,9 @@ mod transport;
 
 use client_wire::{
     MAX_BATCH_BYTES, MAX_BATCH_OPERATIONS, MAX_KEY, MAX_SCAN_ROWS, MAX_VALUE, push_field,
-    take_field,
+    push_optional_value, take_field,
 };
-use replication::{MEMBERS, backup};
+use replication::{DEFAULT_SNAPSHOT_LIMIT, MEMBERS, backup};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,9 +27,24 @@ zeus-node {live|ready|metrics} ADDRESS CA CERT KEY
 zeus-node get ADDRESS CA CERT KEY NAME
 zeus-node put ADDRESS CA CERT KEY SEQUENCE NAME VALUE
 zeus-node batch ADDRESS CA CERT KEY SEQUENCE {put NAME VALUE | delete NAME}...
+zeus-node cas ADDRESS CA CERT KEY SEQUENCE NAME {missing | value EXPECTED} {delete | put VALUE}
 zeus-node scan ADDRESS CA CERT KEY START END LIMIT
 
-Each PEER is ID=ADDRESS,CERT. Use voter IDs 1, 2 and 3.";
+Each PEER is ID=ADDRESS,CERT. Use voter IDs 1, 2 and 3.
+Set ZEUS_SNAPSHOT_LIMIT_MIB for serve, backup and restore (16 to 64, default 16).";
+
+fn snapshot_limit() -> Result<usize> {
+    const MIB: usize = 1024 * 1024;
+    let setting = match std::env::var("ZEUS_SNAPSHOT_LIMIT_MIB") {
+        Ok(value) => value.parse::<usize>().ok(),
+        Err(std::env::VarError::NotPresent) => return Ok(DEFAULT_SNAPSHOT_LIMIT),
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    };
+    setting
+        .filter(|value| (DEFAULT_SNAPSHOT_LIMIT / MIB..=64).contains(value))
+        .map(|value| value * MIB)
+        .ok_or_else(|| "ZEUS_SNAPSHOT_LIMIT_MIB must be an integer from 16 through 64".into())
+}
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -46,16 +61,28 @@ fn run(args: Vec<String>) -> Result<bool> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["backup", id, data, destination] => {
-            backup::create(id.parse()?, Path::new(data), Path::new(destination))?;
+            backup::create(
+                id.parse()?,
+                Path::new(data),
+                Path::new(destination),
+                snapshot_limit()?,
+            )?;
             Ok(true)
         }
         ["restore", id, data, source, first, second, third] => {
+            let snapshot_limit = snapshot_limit()?;
             let first = certificates(first)?.remove(0);
             let second = certificates(second)?.remove(0);
             let third = certificates(third)?.remove(0);
             let cluster =
                 backup::cluster_identity([&first, &second, &third].map(|cert| cert.as_ref()))?;
-            backup::restore(id.parse()?, Path::new(data), Path::new(source), &cluster)?;
+            backup::restore(
+                id.parse()?,
+                Path::new(data),
+                Path::new(source),
+                &cluster,
+                snapshot_limit,
+            )?;
             Ok(true)
         }
         [
@@ -73,6 +100,7 @@ fn run(args: Vec<String>) -> Result<bool> {
             call(address, ca, cert, key, request)
         }
         ["serve", id, data, listen, ca, cert, key, first, second] => {
+            let snapshot_limit = snapshot_limit()?;
             let id = id.parse()?;
             let address = listen.parse()?;
             let (roots, chain, key) = credentials(ca, cert, key)?;
@@ -94,7 +122,15 @@ fn run(args: Vec<String>) -> Result<bool> {
             });
             let client = client_config(roots.clone(), chain.clone(), key.clone_key())?;
             let server = server_config(roots, chain, key)?;
-            server::serve(id, Path::new(data), address, peers, server, client)?;
+            server::serve(
+                id,
+                Path::new(data),
+                address,
+                peers,
+                server,
+                client,
+                snapshot_limit,
+            )?;
             Ok(true)
         }
         ["get", address, ca, cert, key, name] => {
@@ -121,6 +157,41 @@ fn run(args: Vec<String>) -> Result<bool> {
             let mut request = vec![b'C', b'B'];
             request.extend_from_slice(&sequence.to_be_bytes());
             encode_batch(&mut request, operations)?;
+            call(address, ca, cert, key, &request)
+        }
+        [
+            "cas",
+            address,
+            ca,
+            cert,
+            key,
+            sequence,
+            name,
+            condition @ ..,
+        ] => {
+            let sequence: u64 = sequence.parse()?;
+            let (expected, replacement) = match condition {
+                ["missing", "delete"] => (None, None),
+                ["missing", "put", value] => (None, Some(value.as_bytes())),
+                ["value", expected, "delete"] => (Some(expected.as_bytes()), None),
+                ["value", expected, "put", value] => {
+                    (Some(expected.as_bytes()), Some(value.as_bytes()))
+                }
+                _ => return Err(USAGE.into()),
+            };
+            if sequence == 0
+                || [expected, replacement]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| value.len() > MAX_VALUE)
+            {
+                return Err("sequence must be positive and values must fit in 16 KiB".into());
+            }
+            let mut request = b"CA".to_vec();
+            request.extend_from_slice(&sequence.to_be_bytes());
+            encode_key(&mut request, name)?;
+            push_optional_value(&mut request, expected);
+            push_optional_value(&mut request, replacement);
             call(address, ca, cert, key, &request)
         }
         ["scan", address, ca, cert, key, start, end, count] => {

@@ -44,7 +44,11 @@ The standalone partition test blocks peer TCP connections to and from an elected
 
 The snapshot tests cover two interruption points. The standalone test disconnects after the first 64 KiB chunk of an authenticated multi-chunk transfer. The receiver leaves its previous state active and installs the full image when the leader retries. The installation recovery test interrupts after the Raft log durably references the checksummed snapshot file. On reopen, the receiver rebuilds the staged state-machine file, syncs and activates it, then replays the suffix. The test elects the recovered voter and verifies that a retry covered by the snapshot preserves a later overwrite.
 
-The current implementation assembles each transfer in memory and limits the image to 16 MiB. Compaction pauses when the next image would exceed the limit. An interrupted transfer restarts from its first chunk.
+Voters create snapshots directly in checksummed sidecars and retain disk references in Raft storage. They load an image into memory when Raft needs it for catch-up. The transport encodes and decodes the existing 64 KiB chunk framing without a full serialized message buffer. Raft still requires the full image while sending or installing it. The snapshot image limit defaults to 16 MiB and can be raised to 64 MiB through `ZEUS_SNAPSHOT_LIMIT_MIB`. Use the same configured limit on all voters and for backup and restore. Compaction pauses when the next image would exceed the configured limit. An interrupted transfer restarts from its first chunk.
+
+Conditional mutations compare the current value on application of the committed entry. The Raft log uses the `ZC01` command tag, and the retry record appends a byte for the original comparison outcome. An absent expected value matches a missing key. An absent replacement deletes it. Successful and failed comparisons both advance the sequence. A retry returns the durable outcome without re-evaluating the condition. The state change, outcome, and applied index are written in one embedded batch. A cluster must upgrade all voters before it accepts conditional mutations.
+
+Client-role connections can send multiple requests when each frame uses the lowercase `c` kind. The server processes the requests in order and emits one reply per request. Uppercase `C` remains the single-request form. The reusable client keeps caller-owned mutation sequences and follows hints by voter ID within its configured address list.
 
 | Scenario | Fault or ordering | Required result |
 | --- | --- | --- |

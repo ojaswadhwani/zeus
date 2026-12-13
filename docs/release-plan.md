@@ -15,6 +15,15 @@ Sharding, cross-key transactions beyond atomic batches, SQL, and multi-region re
 
 The [replicated preview contract](adr/0006-replication-contract.md) defines the 0.2 client guarantees and failure cases for the acceptance suite.
 
+## Proposed 1.1.0 release
+
+Target Linux x86-64 with the existing three-voter deployment profile. Release the Rust client, replicated compare-and-swap, and disk-backed snapshot creation and chunked transfer. The snapshot limit defaults to 16 MiB and operators can opt in to a limit up to 64 MiB. Raft still holds the full image during transfer and installation. Carry forward the [1.0 compatibility commitments](stable-readiness.md#compatibility-proposal). The direct replicated upgrade to qualify for this release starts from the published 1.0.0 archive and uses a full-cluster stop.
+
+1. Review the feature changes and document the 1.0.0-to-1.1.0 upgrade. Run a rehearsal with the published 1.0.0 binary and extracted candidate. Verify that the candidate preserves existing values, deletions, and retry records across an interrupted upgrade and restart. Keep complete cold copies for rollback before candidate writes. After the candidate accepts writes, recover with the candidate and current directories.
+2. Prepare the release revision with version 1.1.0 in the Cargo manifest and lockfile, and move the new entries into a 1.1.0 changelog section. Review the release notes for the required full-cluster upgrade before enabling conditional writes, the client sequence contract, and the memory implications of a higher snapshot limit.
+3. Qualify the extracted candidate through the [stable Linux workflow](../.github/workflows/stable-linux.yml). Include the 1.0.0 upgrade rehearsal in the workflow. Verify backup and restore, persistent client sessions, conditional retries through leader failure, and follower installation of a snapshot near the 64 MiB image limit. Keep the existing preview and beta rehearsals as compatibility checks. Functional verification is the release gate. Benchmarking remains deferred.
+4. Verify the staged archive's checksum, dependency inventory, and signed provenance against the exact source commit. After review, tag that commit `v1.1.0` and publish the verified archive, checksum, dependency inventory, and release notes with the source commit and provenance verification instructions.
+
 ## Performance and release evidence
 
 The [0.1 alpha checklist](alpha-release.md) records the release gates and benchmark commands.

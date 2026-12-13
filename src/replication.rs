@@ -3,6 +3,7 @@ use raft::eraftpb::{Entry, HardState, Message, Snapshot};
 use raft::{Config, RawNode, Ready, StateRole, Storage};
 use std::collections::VecDeque;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use zeus::{BatchOp, Store};
 
@@ -20,7 +21,8 @@ pub(crate) const APPLIED_INDEX: &[u8] = b"applied-index";
 const HARD_STATE: &[u8] = b"hard-state";
 const SNAPSHOT: &[u8] = b"snapshot-image";
 const BATCH_MAGIC: &[u8] = b"ZB01";
-pub(crate) const MAX_SNAPSHOT_IMAGE: usize = 16 * 1024 * 1024;
+const CAS_MAGIC: &[u8] = b"ZC01";
+pub(crate) const DEFAULT_SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const MIN_STATE_COMPACTION_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Node {
@@ -35,6 +37,7 @@ pub(crate) struct Node {
     data_path: PathBuf,
     cluster: Vec<u8>,
     snapshot_attempt: u64,
+    pub(crate) snapshot_limit: usize,
     pub(crate) snapshot_limit_blocked: bool,
 }
 
@@ -72,37 +75,47 @@ pub(crate) enum ReadReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteReply {
     Applied,
+    ConditionFailed,
     CommandMismatch,
     OutOfSequence,
 }
 
 impl Node {
-    pub(crate) fn open_with_config(root: &Path, mut config: Config, cluster: Vec<u8>) -> Self {
+    pub(crate) fn open_with_config(
+        root: &Path,
+        mut config: Config,
+        cluster: Vec<u8>,
+        snapshot_limit: usize,
+    ) -> io::Result<Self> {
         let id = config.id;
-        let log = Store::open(root.join(format!("{id}.raft"))).unwrap();
+        let log = Store::open(root.join(format!("{id}.raft")))?;
         let data_path = root.join(format!("{id}.data"));
-        let mut data = Store::open(&data_path).unwrap();
-        let image = log
-            .get(SNAPSHOT)
-            .unwrap()
-            .map_or_else(Snapshot::default, |bytes| {
-                let record = Snapshot::parse_from_bytes(&bytes).unwrap();
-                snapshot::load(&data_path, record).unwrap()
-            });
-        let index = image.get_metadata().index;
-        if !image.is_empty() {
-            let rows = snapshot::validate(&image, &cluster).unwrap();
+        let mut data = Store::open(&data_path)?;
+        let reference = match log.get(SNAPSHOT)? {
+            Some(bytes) => Snapshot::parse_from_bytes(&bytes).map_err(io::Error::other)?,
+            None => Snapshot::default(),
+        };
+        let index = reference.get_metadata().index;
+        if !reference.is_empty() {
+            let image = snapshot::load(&data_path, reference.clone(), snapshot_limit)?;
+            let rows = snapshot::validate(&image, &cluster, snapshot_limit)?;
             if stored_index(&data, APPLIED_INDEX) < index {
-                data = snapshot::activate(&data_path, &rows, index).unwrap();
+                data = snapshot::activate(&data_path, &rows, index)?;
             }
         }
-        snapshot::prune(&data_path, &image).unwrap();
-        let storage = RaftStorage::new(image, &read_entries(&log, index), read_hard_state(&log));
+        snapshot::prune(&data_path, &reference)?;
+        let storage = RaftStorage::new(
+            &data_path,
+            reference,
+            &read_entries(&log, index),
+            read_hard_state(&log),
+            snapshot_limit,
+        );
         config.applied = stored_index(&data, APPLIED_INDEX);
         config.read_only_option = raft::ReadOnlyOption::Safe;
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let raft = RawNode::new(&config, storage, &logger).unwrap();
-        Self {
+        Ok(Self {
             raft,
             log,
             data,
@@ -114,18 +127,22 @@ impl Node {
             data_path,
             cluster,
             snapshot_attempt: index,
+            snapshot_limit,
             snapshot_limit_blocked: false,
-        }
+        })
     }
 
-    pub(crate) fn persist_ready(&mut self, ready: &Ready) {
+    pub(crate) fn persist_ready(&mut self, ready: &Ready) -> Snapshot {
         let mut records = Vec::new();
         let image = ready.snapshot();
-        if !image.is_empty() {
-            snapshot::validate(image, &self.cluster).unwrap();
+        let reference = if image.is_empty() {
+            Snapshot::default()
+        } else {
+            snapshot::validate(image, &self.cluster, self.snapshot_limit).unwrap();
             let reference = snapshot::save(&self.data_path, image).unwrap();
             records.push((SNAPSHOT.to_vec(), reference.write_to_bytes().unwrap()));
-        }
+            reference
+        };
         if let Some(state) = ready.hs() {
             records.push((HARD_STATE.to_vec(), state.write_to_bytes().unwrap()));
         }
@@ -149,10 +166,11 @@ impl Node {
             .map(|(key, value)| BatchOp::Put(key, value))
             .collect();
         self.log.write_batch(&batch).unwrap();
+        reference
     }
 
     pub(crate) fn finish(&mut self, mut ready: Ready, outbound: &mut VecDeque<Message>) {
-        self.persist_ready(&ready);
+        let reference = self.persist_ready(&ready);
         if ready.snapshot().is_empty() {
             let mut memory = self.raft.mut_store().write();
             memory.append(ready.entries()).unwrap();
@@ -162,14 +180,19 @@ impl Node {
         } else {
             let image = ready.snapshot();
             let index = image.get_metadata().index;
-            let rows = snapshot::validate(image, &self.cluster).unwrap();
+            let rows = snapshot::validate(image, &self.cluster, self.snapshot_limit).unwrap();
             self.data = snapshot::activate(&self.data_path, &rows, index).unwrap();
             snapshot::prune(&self.data_path, image).unwrap();
             self.unapplied.clear();
             self.snapshot_attempt = index;
             self.snapshot_limit_blocked = false;
-            *self.raft.mut_store() =
-                RaftStorage::new(image.clone(), ready.entries(), read_hard_state(&self.log));
+            *self.raft.mut_store() = RaftStorage::new(
+                &self.data_path,
+                reference,
+                ready.entries(),
+                read_hard_state(&self.log),
+                self.snapshot_limit,
+            );
             self.trim_log(index);
         }
         outbound.extend(ready.take_messages());
@@ -225,30 +248,37 @@ impl Node {
             return;
         }
         self.snapshot_attempt = index;
-        let Some(data) = snapshot::export(&self.data, &self.cluster).unwrap() else {
-            self.snapshot_limit_blocked = true;
-            return;
-        };
         let storage = self.raft.store();
         let mut image = Snapshot::default();
-        image.set_data(data.into());
         let metadata = image.mut_metadata();
         metadata.index = index;
         metadata.term = storage.term(index).unwrap();
         metadata.set_conf_state(storage.initial_state().unwrap().conf_state);
-        let rows = snapshot::validate(&image, &self.cluster).unwrap();
-        // A compacted store has one record per live row. Allow for its headers
-        // as well as the image bytes before deciding whether to rewrite it.
-        let live_bytes = image.data.len() as u64 + 20 * (rows.len() as u64 + 1);
+        let Some((reference, live_bytes)) = snapshot::export(
+            &self.data,
+            &self.data_path,
+            &self.cluster,
+            self.snapshot_limit,
+            image,
+        )
+        .unwrap() else {
+            self.snapshot_limit_blocked = true;
+            return;
+        };
         let compact_state = fs::metadata(&self.data_path).unwrap().len()
             > 2 * live_bytes + MIN_STATE_COMPACTION_BYTES;
-        let reference = snapshot::save(&self.data_path, &image).unwrap();
         self.log
             .put(SNAPSHOT, &reference.write_to_bytes().unwrap())
             .unwrap();
-        snapshot::prune(&self.data_path, &image).unwrap();
+        snapshot::prune(&self.data_path, &reference).unwrap();
         let entries = read_entries(&self.log, index);
-        *self.raft.mut_store() = RaftStorage::new(image, &entries, read_hard_state(&self.log));
+        *self.raft.mut_store() = RaftStorage::new(
+            &self.data_path,
+            reference,
+            &entries,
+            read_hard_state(&self.log),
+            self.snapshot_limit,
+        );
         self.trim_log(index);
         if compact_state {
             self.data.compact().unwrap();
@@ -257,7 +287,7 @@ impl Node {
     }
 
     pub(crate) fn valid_snapshot(&self, image: &Snapshot) -> bool {
-        snapshot::validate(image, &self.cluster).is_ok()
+        snapshot::validate(image, &self.cluster, self.snapshot_limit).is_ok()
     }
 
     fn trim_log(&mut self, index: u64) {
@@ -292,21 +322,41 @@ impl Node {
             u64::from_be_bytes(record[..8].try_into().unwrap())
         });
         if previous_sequence.checked_add(1) == Some(sequence) {
-            // Retaining the exact command makes retries compare byte for byte.
-            let retry_record = [sequence.to_be_bytes().as_slice(), command].concat();
-            let mut batch = decode_batch(command);
+            // Retain the exact command and, for a conditional write, its original outcome.
+            let mut retry_record = [sequence.to_be_bytes().as_slice(), command].concat();
+            let mut result = WriteReply::Applied;
+            let mut batch = if let Some(mut condition) = command.strip_prefix(CAS_MAGIC) {
+                let key = take_command_field(&mut condition);
+                let expected = take_optional_command_value(&mut condition);
+                let replacement = take_optional_command_value(&mut condition);
+                assert!(condition.is_empty());
+                let matched = data.get(key).unwrap().as_deref() == expected;
+                retry_record.push(u8::from(matched));
+                if matched {
+                    vec![match replacement {
+                        Some(value) => BatchOp::Put(key, value),
+                        None => BatchOp::Delete(key),
+                    }]
+                } else {
+                    result = WriteReply::ConditionFailed;
+                    Vec::new()
+                }
+            } else {
+                decode_batch(command)
+            };
             batch.push(BatchOp::Put(&retry_key, &retry_record));
             batch.push(BatchOp::Put(APPLIED_INDEX, index));
             data.write_batch(&batch).unwrap();
-            return WriteReply::Applied;
+            return result;
         }
         data.put(APPLIED_INDEX, index).unwrap();
         match previous {
             Some(record) if sequence == previous_sequence => {
-                if &record[8..] == command {
-                    WriteReply::Applied
-                } else {
-                    WriteReply::CommandMismatch
+                match record[8..].strip_prefix(command) {
+                    Some([1]) if command.starts_with(CAS_MAGIC) => WriteReply::Applied,
+                    Some([0]) if command.starts_with(CAS_MAGIC) => WriteReply::ConditionFailed,
+                    Some([]) if !command.starts_with(CAS_MAGIC) => WriteReply::Applied,
+                    _ => WriteReply::CommandMismatch,
                 }
             }
             _ => WriteReply::OutOfSequence,
@@ -336,10 +386,40 @@ impl Node {
                 command.push(kind);
             }
             for bytes in std::iter::once(key).chain(value) {
-                command.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
-                command.extend_from_slice(bytes);
+                push_command_field(&mut command, bytes);
             }
         }
+        self.submit_command(request, client, sequence, command)
+    }
+
+    pub(crate) fn submit_conditional(
+        &mut self,
+        request: u64,
+        client: &[u8],
+        sequence: u64,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        replacement: Option<&[u8]>,
+    ) -> raft::Result<()> {
+        assert!(key.starts_with(b"client/"));
+        let mut command = CAS_MAGIC.to_vec();
+        push_command_field(&mut command, key);
+        for value in [expected, replacement] {
+            command.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                push_command_field(&mut command, value);
+            }
+        }
+        self.submit_command(request, client, sequence, command)
+    }
+
+    fn submit_command(
+        &mut self,
+        request: u64,
+        client: &[u8],
+        sequence: u64,
+        command: Vec<u8>,
+    ) -> raft::Result<()> {
         let context = [
             request.to_be_bytes().as_slice(),
             &sequence.to_be_bytes(),
@@ -462,14 +542,29 @@ pub(crate) fn retry_key(client: &[u8]) -> Vec<u8> {
     [b"retry/".as_slice(), client].concat()
 }
 
-fn decode_batch(mut command: &[u8]) -> Vec<BatchOp<'_>> {
-    fn take_field<'a>(command: &mut &'a [u8]) -> &'a [u8] {
-        let (length, remainder) = command.split_first_chunk::<4>().unwrap();
-        let (field, remainder) = remainder.split_at(u32::from_be_bytes(*length) as usize);
-        *command = remainder;
-        field
-    }
+fn push_command_field(command: &mut Vec<u8>, field: &[u8]) {
+    command.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
+    command.extend_from_slice(field);
+}
 
+fn take_command_field<'a>(command: &mut &'a [u8]) -> &'a [u8] {
+    let (length, remainder) = command.split_first_chunk::<4>().unwrap();
+    let (field, remainder) = remainder.split_at(u32::from_be_bytes(*length) as usize);
+    *command = remainder;
+    field
+}
+
+fn take_optional_command_value<'a>(command: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (&present, rest) = command.split_first().unwrap();
+    *command = rest;
+    match present {
+        0 => None,
+        1 => Some(take_command_field(command)),
+        _ => panic!("invalid replicated conditional value"),
+    }
+}
+
+fn decode_batch(mut command: &[u8]) -> Vec<BatchOp<'_>> {
     let tagged = if let Some(rest) = command.strip_prefix(BATCH_MAGIC) {
         command = rest;
         true
@@ -485,9 +580,9 @@ fn decode_batch(mut command: &[u8]) -> Vec<BatchOp<'_>> {
         } else {
             1
         };
-        let key = take_field(&mut command);
+        let key = take_command_field(&mut command);
         operations.push(match kind {
-            1 => BatchOp::Put(key, take_field(&mut command)),
+            1 => BatchOp::Put(key, take_command_field(&mut command)),
             2 => BatchOp::Delete(key),
             _ => panic!("invalid replicated batch operation"),
         });

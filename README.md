@@ -4,6 +4,7 @@ Zeus is a planned open-source, durable ordered key-value storage engine written 
 
 - [Release plan](docs/release-plan.md) covers scope, release gates, and documentation.
 - [Replication quickstart](docs/replication-quickstart.md) starts the experimental three-node server.
+- [Rust client](docs/replication-quickstart.md#rust-client) connects to the replicated server and follows leader changes.
 - [Security and AI direction](docs/security-and-ai.md) covers trust boundaries, secure defaults, and integration priorities.
 
 The 0.1 alpha candidate provides a local engine with durable writes, atomic batches, ordered reads, compaction, and checkpoint export. See the [alpha release checklist](docs/alpha-release.md) for verification and benchmark steps.

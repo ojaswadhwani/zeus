@@ -79,7 +79,9 @@ The server accepts one active client operation per leader and gives accepted req
 
 Every 32 applied Raft entries, a voter attempts to create a snapshot and compact its covered Raft log. The snapshot includes retry state and is bound to the configured voter certificates. Transfers use 64 KiB chunks over mutual TLS. If a connection breaks, the next transfer starts from the first chunk. A voter validates the complete image before recording it on disk and installing it.
 
-The current implementation assembles the image in memory and caps it at 16 MiB. If the next image exceeds that limit, the voter retains its prior snapshot and the Raft log continues to grow.
+The snapshot image includes values, keys, retry records, and metadata. The default limit is 16 MiB. To raise it, set `ZEUS_SNAPSHOT_LIMIT_MIB` to a whole number from 16 through 64. For example, `export ZEUS_SNAPSHOT_LIMIT_MIB=32` in the environment that starts each voter. Use the same setting on all three voters and for [backup and restore](backup-restore.md). Apply a limit change with a full-cluster stop and restart. A voter refuses to open a stored snapshot larger than its startup limit.
+
+Snapshot creation writes the image in batches to a checksummed sidecar. Healthy voters retain its metadata and disk reference. During catch-up, Raft loads the image, and the transport encodes and decodes it in chunks without an additional full-size wire buffer. Allow memory for Raft to hold the image while sending or installing it. If the next image exceeds the configured limit, the voter retains its prior snapshot and the Raft log continues to grow.
 
 ## Check health and Raft progress
 
@@ -100,4 +102,42 @@ Build a version of `zeus-node` with the health commands and use the same client 
 | `voter_id`, `role`, `term`, `leader_id` | The responding voter and its local view of Raft. A leader ID of 0 means the voter has no known leader. |
 | `commit_index`, `applied_index` | The voter's known commit index and progress applying entries. Compare applied indexes across voters to see catch-up progress. |
 | `snapshot_index` | The latest snapshot created or installed on this voter. A value of 0 means it has no snapshot. |
-| `snapshot_limit_blocked` | A value of 1 means the latest attempted snapshot exceeded the 16 MiB limit. The value clears on successful snapshot creation or installation and starts at 0 after a restart. |
+| `snapshot_bytes` | The current snapshot image size in bytes. A value of 0 means the voter has no snapshot. |
+| `snapshot_limit_bytes` | The configured snapshot image limit in bytes. |
+| `snapshot_limit_blocked` | A value of 1 means the latest attempted snapshot exceeded the configured limit. The value clears on successful snapshot creation or installation and starts at 0 after a restart. |
+
+## Conditional writes
+
+Use the next mutation sequence to create a key only if it is missing, replace it only if it matches an expected value, or delete it only if it matches. These examples use a fresh client certificate and the current leader address in `leader`.
+
+```sh
+"$zeus_node" cas "$leader" ca.pem conditional.pem conditional.key 1 lease missing put active
+"$zeus_node" cas "$leader" ca.pem conditional.pem conditional.key 2 lease value active put released
+"$zeus_node" cas "$leader" ca.pem conditional.pem conditional.key 3 lease value released delete
+```
+
+`OK` means the condition matched and the mutation committed. `CONDITION_FAILED` means the key did not match the condition and the sequence was consumed. To resolve an unknown outcome, retry the exact command at the same sequence with the same certificate. Both results are durable, and retries return the original result even when a later write changed the key. A missing key and an empty value are distinct conditions. Upgrade all voters before using `cas`.
+
+## Rust client
+
+Enable the `replication` Cargo feature to use `zeus::client::Client`. Supply the voter addresses in voter ID order and the paths to the CA, client certificate, and key.
+
+```rust
+use zeus::client::{Client, CompareOutcome};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = Client::from_pem(
+        ["127.0.0.1:7401".parse()?, "127.0.0.1:7402".parse()?, "127.0.0.1:7403".parse()?],
+        "ca.pem",
+        "client.pem",
+        "client.key",
+    )?;
+    match client.compare_and_swap(1, b"lease", None, Some(b"active"))? {
+        CompareOutcome::Applied => println!("Lease created"),
+        CompareOutcome::ConditionFailed => println!("Lease already exists"),
+    }
+    Ok(())
+}
+```
+
+The client reuses the leader connection, opens a new one when needed, and follows leader hints only to the configured voter addresses. It retries transient failures with the same request bytes. Keep one active writer per certificate and persist your sequence across application restarts. After a mutation returns `Error::Unavailable`, retry the same command and sequence before advancing. The server closes idle sessions after four seconds, and the client reconnects when it next needs the session.

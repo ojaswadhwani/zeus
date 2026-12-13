@@ -26,7 +26,12 @@ pub(crate) fn cluster_identity(certificates: [&[u8]; 3]) -> Result<Vec<u8>> {
     Ok(cluster)
 }
 
-pub(crate) fn create(id: u64, root: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn create(
+    id: u64,
+    root: &Path,
+    destination: &Path,
+    snapshot_limit: usize,
+) -> Result<()> {
     let (raft_path, data_path) = voter_paths(id, root)?;
     // Match the server's lock order and keep both stores locked until publication.
     raft_path.metadata()?;
@@ -36,16 +41,22 @@ pub(crate) fn create(id: u64, root: &Path, destination: &Path) -> Result<()> {
     // Reserve space for any valid set of destination voter certificates.
     let cluster = [0; MEMBERS.len() * (4 + MAX_CERTIFICATE)];
     let index = applied_index(data.get(APPLIED_INDEX)?)?;
-    make_snapshot(data.scan(b"", &ROW_END), &cluster, index)?;
+    make_snapshot(data.scan(b"", &ROW_END), &cluster, index, snapshot_limit)?;
     data.checkpoint(destination)?;
     Ok(())
 }
 
-pub(crate) fn restore(id: u64, root: &Path, source: &Path, cluster: &[u8]) -> Result<()> {
+pub(crate) fn restore(
+    id: u64,
+    root: &Path,
+    source: &Path,
+    cluster: &[u8],
+    snapshot_limit: usize,
+) -> Result<()> {
     let (raft_path, data_path) = voter_paths(id, root)?;
     let table = SortedTable::open(source)?;
     let index = applied_index(table.get(APPLIED_INDEX)?)?;
-    let image = make_snapshot(table.scan(b"", &ROW_END), cluster, index)?;
+    let image = make_snapshot(table.scan(b"", &ROW_END), cluster, index, snapshot_limit)?;
     if fs::read_dir(root)?.next().is_some() {
         return Err("restore requires a fresh voter directory".into());
     }
@@ -93,9 +104,11 @@ fn make_snapshot<'a>(
     rows: impl Iterator<Item = std::io::Result<(&'a [u8], Vec<u8>)>>,
     cluster: &[u8],
     index: u64,
+    snapshot_limit: usize,
 ) -> Result<Snapshot> {
-    let data =
-        snapshot::encode(rows, cluster)?.ok_or("backup exceeds the 16 MiB snapshot limit")?;
+    let data = snapshot::encode(rows, cluster, snapshot_limit)?.ok_or_else(|| {
+        format!("backup exceeds the configured {snapshot_limit}-byte snapshot limit")
+    })?;
     let mut image = Snapshot::default();
     image.set_data(data.into());
     let metadata = image.mut_metadata();
@@ -104,6 +117,6 @@ fn make_snapshot<'a>(
     let mut conf = ConfState::default();
     conf.set_voters(MEMBERS.to_vec());
     metadata.set_conf_state(conf);
-    snapshot::validate(&image, cluster)?;
+    snapshot::validate(&image, cluster, snapshot_limit)?;
     Ok(image)
 }

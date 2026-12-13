@@ -250,6 +250,20 @@ fn spawn_node(
     routes: &[String; 3],
     index: usize,
 ) -> Voter {
+    Voter(
+        voter_command(binary, root, listen, routes, index)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn voter_command(
+    binary: &Path,
+    root: &Path,
+    listen: &str,
+    routes: &[String; 3],
+    index: usize,
+) -> Command {
     let id = index + 1;
     let name = format!("node{id}");
     let mut command = Command::new(binary);
@@ -268,7 +282,8 @@ fn spawn_node(
             command.arg(format!("{peer_id}={address},node{peer_id}.pem"));
         }
     }
-    Voter(command.stdin(Stdio::null()).spawn().unwrap())
+    command.stdin(Stdio::null());
+    command
 }
 
 #[test]
@@ -547,6 +562,7 @@ fn interrupt_snapshot(root: &Path, address: &str, leader: usize, follower: usize
         .scan(&0_u64.to_be_bytes(), &[0xff; 8])
         .flat_map(|row| row.unwrap().1)
         .collect();
+    drop(file);
     assert!(
         image.len() > 256 * 1024,
         "snapshot spans multiple disk chunks"
@@ -684,6 +700,196 @@ fn offline_backup_restores_a_fresh_three_node_cluster() {
     ok(call(&dir.0, address, "put", &["3", "kept", "new"]));
     let new = call(&dir.0, address, "get", &["kept"]);
     assert_eq!(new.stdout, b"new\n");
+}
+
+#[test]
+fn larger_snapshot_can_be_restored_and_transferred_to_an_empty_voter() {
+    const LIMIT_ENV: &str = "ZEUS_SNAPSHOT_LIMIT_MIB";
+    let root = std::env::temp_dir().join(format!("zeus-large-snapshot-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = TestDir(root);
+    issue_credentials(&dir.0);
+    let reserved = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = reserved
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().to_string());
+    drop(reserved);
+    for name in ["source", "node1", "node2", "node3"] {
+        fs::create_dir(dir.0.join(name)).unwrap();
+    }
+
+    // Seed a stopped voter to exercise the size boundary without running a workload.
+    drop(zeus::Store::open(dir.0.join("source/1.raft")).unwrap());
+    let mut data = zeus::Store::open(dir.0.join("source/1.data")).unwrap();
+    data.put(b"applied-index", &64_u64.to_be_bytes()).unwrap();
+    let value = "x".repeat(16 * 1024);
+    for start in (0..1024).step_by(64) {
+        let keys: Vec<_> = (start..start + 64)
+            .map(|i| format!("client/bulk-{i}"))
+            .collect();
+        let batch: Vec<_> = keys
+            .iter()
+            .map(|key| zeus::BatchOp::Put(key.as_bytes(), value.as_bytes()))
+            .collect();
+        data.write_batch(&batch).unwrap();
+    }
+    drop(data);
+
+    let cli = |limit: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(BIN);
+        command.current_dir(&dir.0).args(args).env_remove(LIMIT_ENV);
+        if let Some(limit) = limit {
+            command.env(LIMIT_ENV, limit);
+        }
+        command.output().unwrap()
+    };
+    let ok = |output: Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let backup = ["backup", "1", "source", "large.table"];
+    assert!(String::from_utf8_lossy(&cli(Some("65"), &backup).stderr).contains(LIMIT_ENV));
+    assert!(String::from_utf8_lossy(&cli(None, &backup).stderr).contains("snapshot limit"));
+    assert!(!dir.0.join("large.table").exists());
+    ok(cli(Some("32"), &backup));
+
+    for (id, name) in [("1", "node1"), ("2", "node2")] {
+        let restore = [
+            "restore",
+            id,
+            name,
+            "large.table",
+            "node1.pem",
+            "node2.pem",
+            "node3.pem",
+        ];
+        assert!(String::from_utf8_lossy(&cli(None, &restore).stderr).contains("snapshot limit"));
+        assert_eq!(fs::read_dir(dir.0.join(name)).unwrap().count(), 0);
+        ok(cli(Some("32"), &restore));
+    }
+
+    let command = |i: usize| voter_command(Path::new(BIN), &dir.0, &addresses[i], &addresses, i);
+    let rejected = command(0).env_remove(LIMIT_ENV).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("stored snapshot"));
+    let spawn = |i| Voter(command(i).env(LIMIT_ENV, "32").spawn().unwrap());
+    let mut voters = [Some(spawn(0)), Some(spawn(1)), None];
+    let leader = find_leader(&dir.0, &addresses, &mut voters);
+    let output = call(&dir.0, &addresses[leader], "get", &["bulk-1023"]);
+    assert_eq!(output.stdout, format!("{value}\n").as_bytes());
+
+    voters[2] = Some(spawn(2));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let output = call(&dir.0, &addresses[2], "metrics", &[]);
+        let metrics = String::from_utf8_lossy(&output.stdout);
+        if metrics.lines().any(|line| line == "snapshot_index=64") {
+            assert!(
+                metrics
+                    .lines()
+                    .any(|line| line == "snapshot_limit_bytes=33554432")
+            );
+            let bytes: usize = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix("snapshot_bytes="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(bytes > 16 * 1024 * 1024);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "empty voter failed to install the snapshot: {metrics}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn rust_client_preserves_conditional_retries_across_leader_loss() {
+    use zeus::client::{Client, CompareOutcome, Error};
+
+    let root = std::env::temp_dir().join(format!("zeus-rust-client-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = TestDir(root);
+    issue_credentials(&dir.0);
+    let reserved = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = reserved
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().to_string());
+    drop(reserved);
+    let mut voters = [0, 1, 2].map(|index| {
+        fs::create_dir(dir.0.join(format!("node{}", index + 1))).unwrap();
+        Some(spawn_voter(&dir.0, &addresses, index))
+    });
+    let leader = find_leader(&dir.0, &addresses, &mut voters);
+    let path = |name: &str| dir.0.join(name).to_str().unwrap().to_owned();
+    let (roots, chain, key) =
+        transport::credentials(&path("ca.pem"), &path("client.pem"), &path("client.key")).unwrap();
+    let tls = Arc::new(transport::client_config(roots, chain, key).unwrap());
+    let mut session = transport::connect(
+        addresses[leader].parse().unwrap(),
+        tls,
+        transport::NETWORK_TIMEOUT,
+        None,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        transport::write_frame(&mut session, b"cL").unwrap();
+        assert_eq!(transport::read_frame(&mut session).unwrap(), b"OK");
+    }
+    drop(session);
+    let mut client = Client::from_pem(
+        addresses.each_ref().map(|address| address.parse().unwrap()),
+        &path("ca.pem"),
+        &path("client.pem"),
+        &path("client.key"),
+    )
+    .unwrap();
+
+    let output = call(
+        &dir.0,
+        &addresses[leader],
+        "cas",
+        &["1", "x", "missing", "put", "old"],
+    );
+    assert_eq!(output.stdout, b"OK\n", "{:?}", output.stderr);
+    assert_eq!(client.get(b"x").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(
+        client
+            .compare_and_swap(2, b"x", None, Some(b"new"))
+            .unwrap(),
+        CompareOutcome::ConditionFailed
+    );
+    assert!(matches!(
+        client.put(2, b"x", b"changed"),
+        Err(Error::CommandMismatch)
+    ));
+    let page = client.scan(b"a", b"z", 1).unwrap();
+    assert_eq!(page.rows, vec![(b"x".to_vec(), b"old".to_vec())]);
+    assert!(!page.more);
+
+    signal(voters[leader].as_ref().unwrap(), "-KILL");
+    drop(voters[leader].take());
+    assert_eq!(
+        client
+            .compare_and_swap(2, b"x", None, Some(b"new"))
+            .unwrap(),
+        CompareOutcome::ConditionFailed
+    );
+    assert_eq!(
+        client
+            .compare_and_swap(3, b"x", Some(b"old"), Some(b"\0\xff"))
+            .unwrap(),
+        CompareOutcome::Applied
+    );
+    assert_eq!(client.get(b"x").unwrap(), Some(b"\0\xff".to_vec()));
+    client.delete(4, b"x").unwrap();
+    assert_eq!(client.get(b"x").unwrap(), None);
 }
 
 #[test]

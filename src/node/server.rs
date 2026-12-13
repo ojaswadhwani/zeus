@@ -1,8 +1,8 @@
 use super::client_wire::{
     MAX_BATCH_BYTES, MAX_BATCH_OPERATIONS, MAX_KEY, MAX_SCAN_BYTES, MAX_SCAN_ROWS, MAX_VALUE,
-    push_field, take_field,
+    SESSION, push_field, take_field, take_optional_value,
 };
-use super::replication::{MAX_SNAPSHOT_IMAGE, MEMBERS, Node, ReadReply, WriteReply, backup};
+use super::replication::{MEMBERS, Node, ReadReply, WriteReply, backup};
 use super::transport::{
     NETWORK_TIMEOUT, PEER_TIMEOUT, Peer, Result, connect, read_frame, read_snapshot, write_frame,
     write_snapshot,
@@ -25,8 +25,9 @@ use zeus::BatchOp;
 const TICK: Duration = Duration::from_millis(100);
 const CLIENT_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
+const MAX_CLIENT_SESSIONS: usize = MAX_CONNECTIONS / 2;
 const SNAPSHOT_INTERVAL: u64 = 32;
-const MAX_SNAPSHOT_MESSAGE: usize = MAX_SNAPSHOT_IMAGE + 1024;
+const SNAPSHOT_MESSAGE_OVERHEAD: usize = 1024;
 
 enum Event {
     Peer(Message),
@@ -63,6 +64,7 @@ pub(crate) fn serve(
     mut peers: Vec<Peer>,
     server_tls: ServerConfig,
     client_tls: ClientConfig,
+    snapshot_limit: usize,
 ) -> Result<()> {
     peers.sort_unstable_by_key(|peer| peer.id);
     let cluster = backup::cluster_identity(
@@ -82,13 +84,22 @@ pub(crate) fn serve(
             ..Config::default()
         },
         cluster,
-    );
+        snapshot_limit,
+    )?;
     let listener = TcpListener::bind(address)?;
     let (events, incoming) = mpsc::sync_channel(64);
     let peers = Arc::new(peers);
     let outgoing = peer_senders(id, &peers, Arc::new(client_tls), events.clone());
-    let listener_thread =
-        thread::spawn(move || accept(listener, id, peers, Arc::new(server_tls), events));
+    let listener_thread = thread::spawn(move || {
+        accept(
+            listener,
+            id,
+            peers,
+            Arc::new(server_tls),
+            events,
+            snapshot_limit,
+        )
+    });
     let mut outbound = VecDeque::new();
     let mut next_tick = Instant::now() + TICK;
     let mut active: Option<Client> = None;
@@ -222,7 +233,7 @@ fn start(
 ) -> std::result::Result<Pending, &'static [u8]> {
     const INVALID: &[u8] = b"INVALID";
     let (&action, mut body) = request.split_first().ok_or(INVALID)?;
-    let sequence = if matches!(action, b'P' | b'B') {
+    let sequence = if matches!(action, b'P' | b'B' | b'A') {
         let (sequence, rest) = body.split_first_chunk::<8>().ok_or(INVALID)?;
         body = rest;
         let sequence = u64::from_be_bytes(*sequence);
@@ -277,6 +288,15 @@ fn start(
                 })
                 .collect();
             node.submit_authenticated(request_id, principal, sequence, &operations)
+        }
+        b'A' => {
+            let key = read_key(&mut body).ok_or(INVALID)?;
+            let expected = take_optional_value(&mut body).ok_or(INVALID)?;
+            let replacement = take_optional_value(&mut body).ok_or(INVALID)?;
+            if !body.is_empty() {
+                return Err(INVALID);
+            }
+            node.submit_conditional(request_id, principal, sequence, &key, expected, replacement)
         }
         _ => return Err(INVALID),
     };
@@ -353,6 +373,7 @@ fn complete(node: &mut Node, client: &Client) -> Option<Vec<u8>> {
         Pending::Write(id) => node.replies.iter().find(|(request, _)| *request == id).map(
             |(_, result)| match result {
                 WriteReply::Applied => b"OK".to_vec(),
+                WriteReply::ConditionFailed => b"CONDITION_FAILED".to_vec(),
                 WriteReply::CommandMismatch => b"COMMAND_MISMATCH".to_vec(),
                 WriteReply::OutOfSequence => b"OUT_OF_SEQUENCE".to_vec(),
             },
@@ -373,7 +394,7 @@ fn metrics(node: &Node) -> Vec<u8> {
         StateRole::Leader => "leader",
     };
     format!(
-        "METRICS voter_id={}\nrole={role}\nterm={}\nleader_id={}\ncommit_index={}\napplied_index={}\nsnapshot_index={}\nsnapshot_limit_blocked={}\n",
+        "METRICS voter_id={}\nrole={role}\nterm={}\nleader_id={}\ncommit_index={}\napplied_index={}\nsnapshot_index={}\nsnapshot_limit_blocked={}\nsnapshot_bytes={}\nsnapshot_limit_bytes={}\n",
         raft.id,
         raft.term,
         raft.leader_id,
@@ -381,6 +402,8 @@ fn metrics(node: &Node) -> Vec<u8> {
         raft.raft_log.applied,
         node.raft.store().snapshot_index(),
         u8::from(node.snapshot_limit_blocked),
+        node.raft.store().snapshot_bytes(),
+        node.snapshot_limit,
     )
     .into_bytes()
 }
@@ -395,8 +418,10 @@ fn accept(
     peers: Arc<Vec<Peer>>,
     tls: Arc<ServerConfig>,
     events: SyncSender<Event>,
+    snapshot_limit: usize,
 ) -> Result<()> {
     let connections = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(AtomicUsize::new(0));
     for tcp in listener.incoming() {
         let tcp = tcp?;
         if connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -404,11 +429,12 @@ fn accept(
         }
         connections.fetch_add(1, Ordering::Relaxed);
         let connections = connections.clone();
+        let sessions = sessions.clone();
         let peers = peers.clone();
         let tls = tls.clone();
         let events = events.clone();
         thread::spawn(move || {
-            let _ = receive(tcp, id, &peers, tls, &events);
+            let _ = receive(tcp, id, &peers, tls, &events, snapshot_limit, &sessions);
             connections.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -421,6 +447,8 @@ fn receive(
     peers: &[Peer],
     tls: Arc<ServerConfig>,
     events: &SyncSender<Event>,
+    snapshot_limit: usize,
+    sessions: &AtomicUsize,
 ) -> Result<()> {
     tcp.set_read_timeout(Some(NETWORK_TIMEOUT))?;
     tcp.set_write_timeout(Some(NETWORK_TIMEOUT))?;
@@ -439,14 +467,15 @@ fn receive(
     let (&kind, request) = frame.split_first().ok_or("empty frame")?;
     match (kind, peer) {
         (b'M' | b'S', Some(peer)) if peer.id != id => {
-            let image;
-            let request = if kind == b'S' {
-                image = read_snapshot(&mut stream, request, MAX_SNAPSHOT_MESSAGE)?;
-                &image
+            let message: Message = if kind == b'S' {
+                read_snapshot(
+                    &mut stream,
+                    request,
+                    snapshot_limit + SNAPSHOT_MESSAGE_OVERHEAD,
+                )?
             } else {
-                request
+                Message::parse_from_bytes(request)?
             };
-            let message = Message::parse_from_bytes(request)?;
             if message.from != peer.id
                 || message.to != id
                 || (kind == b'S' && message.get_msg_type() != MessageType::MsgSnapshot)
@@ -459,24 +488,24 @@ fn receive(
             write_frame(&mut stream, b"RECEIVED")?;
         }
         (b'C', None) if certificate.len() <= zeus::MAX_KEY_SIZE - b"retry/".len() => {
-            let (reply, response) = mpsc::sync_channel(1);
-            let expires = Instant::now() + CLIENT_DEADLINE;
-            let result = if events
-                .try_send(Event::Client {
-                    request: request.to_vec(),
-                    principal: certificate.as_ref().to_vec(),
-                    expires,
-                    reply,
+            write_frame(
+                &mut stream,
+                &client_reply(events, certificate.as_ref(), request),
+            )?;
+        }
+        (SESSION, None) if certificate.len() <= zeus::MAX_KEY_SIZE - b"retry/".len() => {
+            if sessions
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_CLIENT_SESSIONS).then_some(count + 1)
                 })
-                .is_ok()
+                .is_err()
             {
-                response
-                    .recv_timeout(CLIENT_DEADLINE)
-                    .unwrap_or_else(|_| b"TIMEOUT".to_vec())
-            } else {
-                b"BUSY".to_vec()
-            };
-            write_frame(&mut stream, &result)?;
+                write_frame(&mut stream, b"BUSY")?;
+                return Ok(());
+            }
+            let result = serve_session(&mut stream, events, certificate.as_ref(), request);
+            sessions.fetch_sub(1, Ordering::Relaxed);
+            result?;
         }
         _ => {
             return Err(io::Error::new(
@@ -487,6 +516,41 @@ fn receive(
         }
     }
     Ok(())
+}
+
+fn serve_session(
+    stream: &mut StreamOwned<ServerConnection, TcpStream>,
+    events: &SyncSender<Event>,
+    principal: &[u8],
+    first: &[u8],
+) -> Result<()> {
+    write_frame(stream, &client_reply(events, principal, first))?;
+    loop {
+        let frame = read_frame(stream)?;
+        let request = frame
+            .strip_prefix(&[SESSION])
+            .ok_or("invalid client session frame")?;
+        write_frame(stream, &client_reply(events, principal, request))?;
+    }
+}
+
+fn client_reply(events: &SyncSender<Event>, principal: &[u8], request: &[u8]) -> Vec<u8> {
+    let (reply, response) = mpsc::sync_channel(1);
+    let expires = Instant::now() + CLIENT_DEADLINE;
+    if events
+        .try_send(Event::Client {
+            request: request.to_vec(),
+            principal: principal.to_vec(),
+            expires,
+            reply,
+        })
+        .is_err()
+    {
+        return b"BUSY".to_vec();
+    }
+    response
+        .recv_timeout(CLIENT_DEADLINE)
+        .unwrap_or_else(|_| b"TIMEOUT".to_vec())
 }
 
 fn peer_senders(
@@ -511,10 +575,10 @@ fn peer_senders(
                         PEER_TIMEOUT,
                         Some(&peer.certificate),
                     )?;
-                    let bytes = message.write_to_bytes()?;
                     if message.get_msg_type() == MessageType::MsgSnapshot {
-                        write_snapshot(&mut stream, &bytes)?;
+                        write_snapshot(&mut stream, &message)?;
                     } else {
+                        let bytes = message.write_to_bytes()?;
                         write_frame(&mut stream, &[b"M".as_slice(), &bytes].concat())?;
                     }
                     Ok(read_frame(&mut stream)? == b"RECEIVED")

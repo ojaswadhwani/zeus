@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added an opt-in snapshot image limit up to 64 MiB for replicated voters, backup, and restore. The default is 16 MiB. Voter metrics report the current snapshot image size and configured limit.
+- Stream replicated snapshot creation to checksummed disk sidecars and peer transfers in bounded chunks. Raft loads the complete image when sending or installing it.
+- Added replicated compare-and-swap through `zeus-node cas` and the Rust client. Retries preserve the original outcome of both matched and failed comparisons.
+- Added a synchronous Rust client with persistent mutual TLS sessions, leader discovery, and retry handling under the `replication` feature.
 - Reclaim obsolete replicated state-machine records after snapshot creation when enough dead space has accumulated. Snapshot sidecars now sync multiple chunks per batch.
 - Added a repeated-overwrite soak and an offline upgrade rehearsal from `0.3.0-beta.2`, including pre-write rollback and a candidate restart after a new write.
 

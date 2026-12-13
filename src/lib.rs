@@ -3,6 +3,17 @@
 mod table;
 pub use table::SortedTable;
 
+#[cfg(feature = "replication")]
+pub mod client;
+#[cfg(feature = "replication")]
+#[allow(dead_code)]
+#[path = "node/client_wire.rs"]
+mod client_wire;
+#[cfg(feature = "replication")]
+#[allow(dead_code)]
+#[path = "node/transport.rs"]
+mod client_transport;
+
 use table::{Index, LIVE_MAGIC, Location, read_value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -98,6 +109,15 @@ impl Store {
             .into_iter()
             .flatten()
             .map(|(key, location)| read_value(&self.log, key, location).map(|value| (key.as_slice(), value)))
+    }
+
+    /// Iterate the key and value lengths in a half-open interval without reading value bytes.
+    pub fn scan_sizes(&self, start: &[u8], end: &[u8]) -> impl Iterator<Item = (usize, usize)> {
+        (start < end)
+            .then(|| self.entries.range::<[u8], _>((Included(start), Excluded(end))))
+            .into_iter()
+            .flatten()
+            .map(|(key, location)| (key.len(), location.size))
     }
 
     /// A successful return means the complete record has been synced to disk.

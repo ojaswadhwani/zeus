@@ -1,4 +1,4 @@
-use super::{APPLIED_INDEX, MAX_SNAPSHOT_IMAGE, MEMBERS, stored_index};
+use super::{APPLIED_INDEX, MEMBERS, stored_index};
 use raft::eraftpb::{Entry, HardState, Snapshot};
 use raft::storage::MemStorageCore;
 use raft::{GetEntriesContext, RaftState, Storage, StorageError, storage::MemStorage};
@@ -18,48 +18,111 @@ fn image_path(path: &Path, image: &Snapshot) -> PathBuf {
     path.with_extension(format!("snapshot-{}-{}", metadata.index, metadata.term))
 }
 
-/// Publish a checksummed sidecar before writing its reference into the Raft log.
-pub(super) fn save(path: &Path, image: &Snapshot) -> io::Result<Snapshot> {
-    let stage = path.with_extension("snapshot-staging");
-    remove_if_exists(&stage)?;
-    let mut file = Store::open(&stage)?;
-    for (batch_index, bytes) in image
-        .data
-        .chunks(DISK_CHUNK * DISK_BATCH_CHUNKS)
-        .enumerate()
-    {
-        let first = batch_index * DISK_BATCH_CHUNKS;
-        let keys: Vec<_> = (first..first + DISK_BATCH_CHUNKS)
-            .map(|index| (index as u64).to_be_bytes())
+struct Sidecar {
+    store: Store,
+    path: PathBuf,
+    buffer: Vec<u8>,
+    next_chunk: u64,
+    length: usize,
+}
+
+impl Sidecar {
+    fn open(path: &Path) -> io::Result<Self> {
+        let path = path.with_extension("snapshot-staging");
+        remove_if_exists(&path)?;
+        Ok(Self {
+            store: Store::open(&path)?,
+            path,
+            buffer: Vec::with_capacity(DISK_CHUNK * DISK_BATCH_CHUNKS),
+            next_chunk: 0,
+            length: 0,
+        })
+    }
+
+    fn append(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        self.length += bytes.len();
+        while !bytes.is_empty() {
+            let count = bytes
+                .len()
+                .min(DISK_CHUNK * DISK_BATCH_CHUNKS - self.buffer.len());
+            let (part, rest) = bytes.split_at(count);
+            self.buffer.extend_from_slice(part);
+            bytes = rest;
+            if self.buffer.len() == DISK_CHUNK * DISK_BATCH_CHUNKS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<_> = (self.next_chunk..self.next_chunk + DISK_BATCH_CHUNKS as u64)
+            .map(u64::to_be_bytes)
             .collect();
         let batch: Vec<_> = keys
             .iter()
-            .zip(bytes.chunks(DISK_CHUNK))
+            .zip(self.buffer.chunks(DISK_CHUNK))
             .map(|(key, chunk)| BatchOp::Put(key, chunk))
             .collect();
-        file.write_batch(&batch)?;
+        self.store.write_batch(&batch)?;
+        self.next_chunk += batch.len() as u64;
+        self.buffer.clear();
+        Ok(())
     }
-    drop(file);
-    fs::rename(stage, image_path(path, image))?;
-    File::open(path.parent().unwrap())?.sync_all()?;
 
-    let mut reference = Snapshot::default();
-    reference.set_metadata(image.get_metadata().clone());
-    reference.set_data(
-        [REFERENCE, &(image.data.len() as u64).to_be_bytes()]
-            .concat()
-            .into(),
-    );
-    Ok(reference)
+    // Publish the checksummed sidecar before its reference can enter the Raft log.
+    fn publish(mut self, path: &Path, mut reference: Snapshot) -> io::Result<Snapshot> {
+        self.flush()?;
+        drop(self.store);
+        fs::rename(self.path, image_path(path, &reference))?;
+        File::open(path.parent().unwrap())?.sync_all()?;
+        reference.set_data(
+            [REFERENCE, &(self.length as u64).to_be_bytes()]
+                .concat()
+                .into(),
+        );
+        Ok(reference)
+    }
 }
 
-pub(super) fn load(path: &Path, mut record: Snapshot) -> io::Result<Snapshot> {
-    let Some(length) = record.data.strip_prefix(REFERENCE) else {
+pub(super) fn save(path: &Path, image: &Snapshot) -> io::Result<Snapshot> {
+    let mut sidecar = Sidecar::open(path)?;
+    sidecar.append(&image.data)?;
+    let mut reference = Snapshot::default();
+    reference.set_metadata(image.get_metadata().clone());
+    sidecar.publish(path, reference)
+}
+
+fn reference_length(record: &Snapshot) -> io::Result<Option<u64>> {
+    record
+        .data
+        .strip_prefix(REFERENCE)
+        .map(|length| {
+            length
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| invalid())
+        })
+        .transpose()
+}
+
+pub(super) fn load(path: &Path, mut record: Snapshot, limit: usize) -> io::Result<Snapshot> {
+    let Some(length) = reference_length(&record)? else {
         // Earlier preview nodes kept the complete snapshot inline.
         return Ok(record);
     };
-    let length = u64::from_be_bytes(length.try_into().map_err(|_| invalid())?);
-    if length == 0 || length > MAX_SNAPSHOT_IMAGE as u64 {
+    if length > limit as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "stored snapshot is {length} bytes, exceeding the configured {limit}-byte limit"
+            ),
+        ));
+    }
+    if length == 0 {
         return Err(invalid());
     }
     let length = length as usize;
@@ -107,21 +170,36 @@ pub(super) fn prune(path: &Path, image: &Snapshot) -> io::Result<()> {
 
 pub(crate) struct RaftStorage {
     memory: MemStorage,
-    image: Snapshot,
+    reference: Snapshot,
+    data_path: PathBuf,
+    limit: usize,
 }
 
 impl RaftStorage {
-    pub(super) fn new(image: Snapshot, entries: &[Entry], hard_state: HardState) -> Self {
+    pub(super) fn new(
+        data_path: &Path,
+        reference: Snapshot,
+        entries: &[Entry],
+        hard_state: HardState,
+        limit: usize,
+    ) -> Self {
         let memory = MemStorage::new_with_conf_state((MEMBERS.to_vec(), vec![]));
         {
             let mut store = memory.wl();
-            if !image.is_empty() {
-                store.apply_snapshot(image.clone()).unwrap();
+            if !reference.is_empty() {
+                let mut snapshot = Snapshot::default();
+                snapshot.set_metadata(reference.get_metadata().clone());
+                store.apply_snapshot(snapshot).unwrap();
             }
             store.append(entries).unwrap();
             store.set_hardstate(hard_state);
         }
-        Self { memory, image }
+        Self {
+            memory,
+            reference,
+            data_path: data_path.to_owned(),
+            limit,
+        }
     }
 
     pub(super) fn write(&self) -> RwLockWriteGuard<'_, MemStorageCore> {
@@ -129,7 +207,13 @@ impl RaftStorage {
     }
 
     pub(crate) fn snapshot_index(&self) -> u64 {
-        self.image.get_metadata().index
+        self.reference.get_metadata().index
+    }
+
+    pub(crate) fn snapshot_bytes(&self) -> usize {
+        reference_length(&self.reference)
+            .unwrap()
+            .map_or(self.reference.data.len(), |len| len as usize)
     }
 }
 
@@ -161,41 +245,90 @@ impl Storage for RaftStorage {
     }
 
     fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
-        if self.image.is_empty() || self.snapshot_index() < request_index {
+        if self.reference.is_empty() || self.snapshot_index() < request_index {
             return Err(raft::Error::Store(
                 StorageError::SnapshotTemporarilyUnavailable,
             ));
         }
-        Ok(self.image.clone())
+        load(&self.data_path, self.reference.clone(), self.limit).map_err(|error| {
+            raft::Error::Store(if error.kind() == io::ErrorKind::WouldBlock {
+                StorageError::SnapshotTemporarilyUnavailable
+            } else {
+                StorageError::Other(error.into())
+            })
+        })
     }
 }
 
-pub(super) fn export(data: &Store, cluster: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    // The replicated store reserves these prefixes and keeps the applied index
-    // in its own key, so the range includes all state-machine records.
-    encode(data.scan(APPLIED_INDEX, b"retry0"), cluster)
+pub(super) fn export(
+    data: &Store,
+    path: &Path,
+    cluster: &[u8],
+    limit: usize,
+    metadata: Snapshot,
+) -> io::Result<Option<(Snapshot, u64)>> {
+    let mut length = MAGIC.len() + 4 + cluster.len();
+    let mut count = 0;
+    for (key_size, value_size) in data.scan_sizes(APPLIED_INDEX, b"retry0") {
+        length += 8 + key_size + value_size;
+        if length > limit {
+            return Ok(None);
+        }
+        count += 1;
+    }
+    let mut sidecar = Sidecar::open(path)?;
+    write_image(
+        data.scan(APPLIED_INDEX, b"retry0"),
+        cluster,
+        limit,
+        |bytes| sidecar.append(bytes),
+    )?;
+    assert_eq!(sidecar.length, length);
+    let reference = sidecar.publish(path, metadata)?;
+    // Estimate the compacted state-machine file, including per-row framing.
+    Ok(Some((reference, length as u64 + 20 * (count + 1))))
 }
 
 pub(super) fn encode<'a>(
     rows: impl Iterator<Item = io::Result<(&'a [u8], Vec<u8>)>>,
     cluster: &[u8],
+    limit: usize,
 ) -> io::Result<Option<Vec<u8>>> {
-    let mut image = MAGIC.to_vec();
-    append_field(&mut image, cluster);
-    for entry in rows {
-        let (key, value) = entry?;
-        if image.len() + 8 + key.len() + value.len() > MAX_SNAPSHOT_IMAGE {
-            return Ok(None);
-        }
-        append_field(&mut image, key);
-        append_field(&mut image, &value);
-    }
-    Ok(Some(image))
+    let mut image = Vec::new();
+    let fits = write_image(rows, cluster, limit, |bytes| {
+        image.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(fits.then_some(image))
 }
 
-fn append_field(image: &mut Vec<u8>, field: &[u8]) {
-    image.extend_from_slice(&(field.len() as u32).to_be_bytes());
-    image.extend_from_slice(field);
+fn write_image<'a>(
+    rows: impl Iterator<Item = io::Result<(&'a [u8], Vec<u8>)>>,
+    cluster: &[u8],
+    limit: usize,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut length = MAGIC.len() + 4 + cluster.len();
+    if length > limit {
+        return Ok(false);
+    }
+    write(MAGIC)?;
+    write_field(&mut write, cluster)?;
+    for entry in rows {
+        let (key, value) = entry?;
+        length += 8 + key.len() + value.len();
+        if length > limit {
+            return Ok(false);
+        }
+        write_field(&mut write, key)?;
+        write_field(&mut write, &value)?;
+    }
+    Ok(true)
+}
+
+fn write_field(write: &mut impl FnMut(&[u8]) -> io::Result<()>, field: &[u8]) -> io::Result<()> {
+    write(&(field.len() as u32).to_be_bytes())?;
+    write(field)
 }
 
 fn field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
@@ -214,6 +347,7 @@ fn invalid() -> io::Error {
 pub(super) fn validate<'a>(
     snapshot: &'a Snapshot,
     cluster: &[u8],
+    limit: usize,
 ) -> io::Result<Vec<(&'a [u8], &'a [u8])>> {
     let metadata = snapshot.get_metadata();
     let conf = metadata.get_conf_state();
@@ -224,7 +358,7 @@ pub(super) fn validate<'a>(
         || !conf.voters_outgoing.is_empty()
         || !conf.learners_next.is_empty()
         || conf.auto_leave
-        || snapshot.data.len() > MAX_SNAPSHOT_IMAGE
+        || snapshot.data.len() > limit
     {
         return Err(invalid());
     }

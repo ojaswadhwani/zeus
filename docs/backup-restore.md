@@ -11,7 +11,7 @@ For a planned recovery point, pause client writes, resolve outstanding write res
 "$zeus_node" backup 1 node1 zeus-backup.table
 ```
 
-The command takes exclusive store locks and publishes a checksummed file at a new path. Store the file as sensitive data. It contains values and client retry records in plaintext. The state must fit within the 16 MiB snapshot image limit, with up to 12,300 bytes reserved for destination voter identities. Keep a copy of the original backup file for each restore attempt.
+The command takes exclusive store locks and publishes a checksummed file at a new path. Store the file as sensitive data. It contains values and client retry records in plaintext. The state must fit within the configured snapshot image limit, with up to 12,300 bytes reserved for destination voter identities. The limit defaults to 16 MiB. If the cluster uses `ZEUS_SNAPSHOT_LIMIT_MIB`, set the same value for backup, restore, and every `serve` command on the destination. Keep a copy of the original backup file for each restore attempt.
 
 ## Restore all three voters
 
